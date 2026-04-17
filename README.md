@@ -1,4 +1,4 @@
-# Sample Hardhat 3 Beta Project (`mocha` and `ethers`)
+# Sample Hardhat 3 Beta Project (`ethers`)
 
 This project showcases a Hardhat 3 Beta project using `mocha` for tests and the `ethers` library for Ethereum interactions.
 
@@ -10,7 +10,7 @@ This example project includes:
 
 - A simple Hardhat configuration file.
 - Foundry-compatible Solidity unit tests.
-- TypeScript integration tests using `mocha` and ethers.js
+- TypeScript integration tests using ethers.js
 - Examples demonstrating how to connect to different types of networks, including locally simulating OP mainnet.
 
 ## Usage
@@ -23,11 +23,10 @@ To run all the tests in the project, execute the following command:
 npx hardhat test
 ```
 
-You can also selectively run the Solidity or `mocha` tests:
+You can also selectively run the Solidity  tests:
 
 ```shell
 npx hardhat test solidity
-npx hardhat test mocha
 ```
 
 ### Make a deployment to Sepolia

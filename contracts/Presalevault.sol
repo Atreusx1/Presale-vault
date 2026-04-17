@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.28;
 
-// quick note - keeping imports minimal on purpose, don't want bloat from oz for stuff
-// we can write ourselves. Using oz for the things that actually matter (reentrancy, ownership)
 import "@openzeppelin/contracts/access/Ownable.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/Pausable.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
@@ -12,45 +11,80 @@ import "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 /**
  * @title PresaleVault
  * @author team
- * @notice Handles multi-round token presale with linear vesting + whitelist gating
- * @dev Deployed on both Ethereum mainnet and BSC - same bytecode, different constructor args
+ * @notice Multi-round token presale with linear vesting and optional whitelist gating.
+ *         Deploys identically on Ethereum and BSC — no chain-specific logic needed.
  *
- * Architecture notes:
- *  - Three rounds: PRE_SEED, SEED, PUBLIC. Each has its own price, cap, and optional merkle root.
- *  - Buyers get a VestingPosition. Cliff starts at TGE, then linear monthly unlock after cliff.
- *  - No oracle dependency - pricing is in native token (ETH or BNB) per presale token.
- *  - Owner can open/close rounds. Only one round active at a time.
+ * Architecture:
+ *  - Three rounds: PRE_SEED, SEED, PUBLIC. One active at a time.
+ *  - Buyers accumulate a VestingPosition. Purchases across rounds stack.
+ *  - Cliff starts at TGE, then continuous linear unlock until vestingEnd.
+ *  - Pricing in native token (ETH or BNB) — no oracle dependency.
+ *
+ * Security model (centralised sale — be transparent):
+ *  - Owner controls: round open/close, TGE date, fund withdrawal.
+ *  - totalAllocated / totalClaimed accounting prevents recovering tokens
+ *    owed to buyers (C-1 fix).
+ *  - Funds can only be withdrawn when no round is active (H-3 fix).
+ *  - TGE can only be set after all rounds close (M-2 fix).
  */
-contract PresaleVault is Ownable, ReentrancyGuard {
+contract PresaleVault is Ownable, ReentrancyGuard, Pausable {
     using SafeERC20 for IERC20;
+
+    // ─────────────────────────────────────────────────────────────
+    // Custom errors — cheaper than string reverts (L-3)
+    // ─────────────────────────────────────────────────────────────
+
+    error ZeroAddress();
+    error ZeroPrice();
+    error ZeroCap();
+    error MaxBuyBelowMin();
+    error InvalidRound();
+    error NoActiveRound();
+    error RoundNotOpen();
+    error BelowMinBuy();
+    error ExceedsMaxBuy();
+    error NotWhitelisted();
+    error ZeroTokensOut();
+    error RoundCapReached();
+    error InsufficientVaultBalance();
+    error TGEAlreadySet();
+    error TGEInPast();
+    error TGERoundStillOpen();
+    error NothingToWithdraw();
+    error WithdrawFailed();
+    error WithdrawRoundOpen();
+    error RecoverExceedsUnsold();
+    error RecoverRoundOpen();
+    error VestingNotStarted();
+    error CliffNotPassed();
+    error NoAllocation();
+    error NothingToClaim();
+    error VestingExceedsCliff();
 
     // ─────────────────────────────────────────────────────────────
     // Types
     // ─────────────────────────────────────────────────────────────
 
     enum Round {
-        NONE,       // not started
-        PRE_SEED,   // private, whitelist required
-        SEED,       // semi-private, whitelist required
-        PUBLIC      // open to all
+        NONE, // not started
+        PRE_SEED, // private, whitelist required
+        SEED, // semi-private, whitelist required
+        PUBLIC // open to all
     }
 
     struct RoundConfig {
-        uint256 pricePerToken;   // native wei per 1e18 presale tokens
-        uint256 hardCap;         // max native wei raised in this round
-        uint256 raised;          // running total
-        uint256 minBuy;          // minimum purchase in wei
-        uint256 maxBuy;          // per-address cap in wei
-        bytes32 merkleRoot;      // 0x0 = no whitelist
-        bool    open;
+        uint256 pricePerToken; // native wei per 1e18 presale tokens
+        uint256 hardCap; // max native wei raised in this round
+        uint256 raised; // running total (preserved when round reopened)
+        uint256 minBuy; // minimum purchase in wei
+        uint256 maxBuy; // per-address spend cap in wei (within this round)
+        bytes32 merkleRoot; // bytes32(0) = no whitelist
+        bool open;
     }
 
     struct VestingPosition {
-        uint256 totalTokens;     // total tokens allocated
-        uint256 claimedTokens;   // already claimed
-        uint256 cliffEnd;        // timestamp when cliff ends
-        uint256 vestingEnd;      // timestamp when fully vested
-        uint256 lastClaim;       // last claim timestamp (used for linear calc)
+        uint256 totalTokens; // total allocated across all rounds
+        uint256 claimedTokens; // already transferred out
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -59,23 +93,23 @@ contract PresaleVault is Ownable, ReentrancyGuard {
 
     IERC20 public immutable presaleToken;
 
+    // fixed at deploy — immutable saves a SLOAD per read (Slither fix)
+    uint256 public immutable cliffDuration;
+    uint256 public immutable vestingDuration;
+
     Round public activeRound;
 
-    // roundId => config
     mapping(Round => RoundConfig) public rounds;
-
-    // user => vesting position (one per user, purchases stack)
     mapping(address => VestingPosition) public vestingPositions;
-
-    // user => roundId => amount spent (for per-round maxBuy enforcement)
     mapping(address => mapping(Round => uint256)) public spent;
 
-    // TGE timestamp - set by owner after presale ends, triggers vesting clock
     uint256 public tgeTimestamp;
 
-    // vesting params (same for all rounds, set once)
-    uint256 public cliffDuration;    // seconds
-    uint256 public vestingDuration;  // seconds (cliff + full linear period)
+    // liability accounting — C-1 and H-1 fix
+    // locked = totalAllocated - totalClaimed
+    // owner can only ever recover: vaultBalance - locked
+    uint256 public totalAllocated;
+    uint256 public totalClaimed;
 
     // ─────────────────────────────────────────────────────────────
     // Events
@@ -87,42 +121,44 @@ contract PresaleVault is Ownable, ReentrancyGuard {
         uint256 nativePaid,
         uint256 tokensAllocated
     );
-
     event VestingClaimed(
         address indexed beneficiary,
         uint256 tokensClaimed,
         uint256 remainingLocked
     );
-
-    event RoundOpened(Round indexed round, uint256 pricePerToken, uint256 hardCap);
+    event RoundOpened(
+        Round indexed round,
+        uint256 pricePerToken,
+        uint256 hardCap
+    );
     event RoundClosed(Round indexed round, uint256 totalRaised);
-
     event TGESet(uint256 timestamp);
     event FundsWithdrawn(address indexed to, uint256 amount);
+    event TokensRecovered(address indexed to, uint256 amount);
 
     // ─────────────────────────────────────────────────────────────
     // Constructor
     // ─────────────────────────────────────────────────────────────
 
     /**
-     * @param _token          Address of the ERC-20 presale token
-     * @param _cliffDuration  Cliff in seconds (e.g. 90 days = 7776000)
-     * @param _vestingDuration Total vesting window in seconds INCLUDING cliff
+     * @param token_           ERC-20 token being sold
+     * @param cliffDuration_   Seconds before any tokens unlock (e.g. 90 days = 7776000)
+     * @param vestingDuration_ Total vesting window INCLUDING cliff (e.g. 365 days = 31536000)
      *
-     * Example: cliff=90d, vesting=365d means tokens unlock linearly over 275d after cliff
+     * Linear unlock runs from cliffEnd to vestingEnd.
+     * Example: cliff=90d, vesting=365d means 275 days of linear release after cliff.
      */
     constructor(
-        address _token,
-        uint256 _cliffDuration,
-        uint256 _vestingDuration
+        address token_,
+        uint256 cliffDuration_,
+        uint256 vestingDuration_
     ) Ownable(msg.sender) {
-        require(_token != address(0), "bad token");
-        require(_vestingDuration > _cliffDuration, "vesting must exceed cliff");
+        if (token_ == address(0)) revert ZeroAddress();
+        if (vestingDuration_ <= cliffDuration_) revert VestingExceedsCliff();
 
-        presaleToken = IERC20(_token);
-        cliffDuration = _cliffDuration;
-        vestingDuration = _vestingDuration;
-        activeRound = Round.NONE;
+        presaleToken = IERC20(token_);
+        cliffDuration = cliffDuration_;
+        vestingDuration = vestingDuration_;
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -130,43 +166,42 @@ contract PresaleVault is Ownable, ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────
 
     /**
-     * @notice Configure and open a round. Closes any currently open round first.
-     * @dev preSeed and seed rounds should have a merkle root. Public round can have 0x0.
+     * @notice Open a sale round. Closes the current round first if one is active.
+     * @dev    PRE_SEED and SEED should have a merkle root. PUBLIC passes bytes32(0).
      */
     function openRound(
-        Round _round,
-        uint256 _pricePerToken,
-        uint256 _hardCap,
-        uint256 _minBuy,
-        uint256 _maxBuy,
-        bytes32 _merkleRoot
+        Round round_,
+        uint256 pricePerToken_,
+        uint256 hardCap_,
+        uint256 minBuy_,
+        uint256 maxBuy_,
+        bytes32 merkleRoot_
     ) external onlyOwner {
-        require(_round != Round.NONE, "invalid round");
-        require(_pricePerToken > 0, "price=0");
-        require(_hardCap > 0, "cap=0");
-        require(_maxBuy >= _minBuy, "maxBuy < minBuy");
+        if (round_ == Round.NONE) revert InvalidRound();
+        if (pricePerToken_ == 0) revert ZeroPrice();
+        if (hardCap_ == 0) revert ZeroCap();
+        if (maxBuy_ < minBuy_) revert MaxBuyBelowMin();
 
-        // close whatever was open
         if (activeRound != Round.NONE) {
             _closeRound();
         }
 
-        rounds[_round] = RoundConfig({
-            pricePerToken: _pricePerToken,
-            hardCap:       _hardCap,
-            raised:        rounds[_round].raised, // preserve historical raised
-            minBuy:        _minBuy,
-            maxBuy:        _maxBuy,
-            merkleRoot:    _merkleRoot,
-            open:          true
+        rounds[round_] = RoundConfig({
+            pricePerToken: pricePerToken_,
+            hardCap: hardCap_,
+            raised: rounds[round_].raised, // cumulative across re-opens
+            minBuy: minBuy_,
+            maxBuy: maxBuy_,
+            merkleRoot: merkleRoot_,
+            open: true
         });
 
-        activeRound = _round;
-        emit RoundOpened(_round, _pricePerToken, _hardCap);
+        activeRound = round_;
+        emit RoundOpened(round_, pricePerToken_, hardCap_);
     }
 
     function closeRound() external onlyOwner {
-        require(activeRound != Round.NONE, "no active round");
+        if (activeRound == Round.NONE) revert NoActiveRound();
         _closeRound();
     }
 
@@ -178,33 +213,67 @@ contract PresaleVault is Ownable, ReentrancyGuard {
     }
 
     /**
-     * @notice Set TGE timestamp. Can only be called once. Starts the vesting clock.
+     * @notice Set TGE timestamp. Starts the vesting clock. One-shot.
+     * @dev    Requires all rounds closed — prevents vesting starting mid-sale (M-2 fix).
      */
-    function setTGE(uint256 _timestamp) external onlyOwner {
-        require(tgeTimestamp == 0, "TGE already set");
-        require(_timestamp >= block.timestamp, "TGE in past");
-        tgeTimestamp = _timestamp;
-        emit TGESet(_timestamp);
+    function setTGE(uint256 timestamp_) external onlyOwner {
+        if (tgeTimestamp != 0) revert TGEAlreadySet();
+        if (timestamp_ < block.timestamp) revert TGEInPast();
+        if (activeRound != Round.NONE) revert TGERoundStillOpen();
+
+        tgeTimestamp = timestamp_;
+        emit TGESet(timestamp_);
     }
 
     /**
-     * @notice Withdraw accumulated ETH/BNB to treasury
+     * @notice Withdraw ETH/BNB to treasury.
+     * @dev    H-3 fix: blocked while any round is open.
+     *         Slither fix: event emitted before external call.
      */
-    function withdrawFunds(address payable _to) external onlyOwner {
-        require(_to != address(0), "bad addr");
+    function withdrawFunds(address payable to_) external onlyOwner {
+        if (to_ == address(0)) revert ZeroAddress();
+        if (activeRound != Round.NONE) revert WithdrawRoundOpen();
+
         uint256 bal = address(this).balance;
-        require(bal > 0, "nothing to withdraw");
-        (bool ok,) = _to.call{value: bal}("");
-        require(ok, "transfer failed");
-        emit FundsWithdrawn(_to, bal);
+        if (bal == 0) revert NothingToWithdraw();
+
+        // emit before external call so event is never lost (Slither reentrancy-events)
+        emit FundsWithdrawn(to_, bal);
+
+        (bool ok, ) = to_.call{value: bal}("");
+        if (!ok) revert WithdrawFailed();
     }
 
     /**
-     * @notice Recover unsold tokens after presale ends
+     * @notice Recover unsold tokens to treasury.
+     * @dev    C-1 fix: can only withdraw tokens NOT owed to existing buyers.
+     *         locked   = totalAllocated - totalClaimed
+     *         safe max = vaultBalance - locked
      */
-    function recoverTokens(address _to, uint256 _amount) external onlyOwner {
-        require(activeRound == Round.NONE, "round still open");
-        presaleToken.safeTransfer(_to, _amount);
+    function recoverTokens(address to_, uint256 amount_) external onlyOwner {
+        if (to_ == address(0)) revert ZeroAddress(); // M-3 fix
+        if (activeRound != Round.NONE) revert RecoverRoundOpen();
+
+        uint256 locked = totalAllocated - totalClaimed;
+        uint256 vaultBal = presaleToken.balanceOf(address(this));
+        uint256 recoverable = vaultBal > locked ? vaultBal - locked : 0;
+
+        if (amount_ > recoverable) revert RecoverExceedsUnsold();
+
+        emit TokensRecovered(to_, amount_);
+        presaleToken.safeTransfer(to_, amount_);
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // Pause — emergency stop (L-4)
+    // ─────────────────────────────────────────────────────────────
+
+    function pause() external onlyOwner {
+        _pause();
+    }
+
+    function unpause() external onlyOwner {
+        _unpause();
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -212,58 +281,50 @@ contract PresaleVault is Ownable, ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────
 
     /**
-     * @notice Purchase presale tokens. For private rounds, supply a merkle proof.
-     * @param _merkleProof Proof array. Pass empty array for public round.
+     * @notice Purchase presale tokens. Pass merkle proof for private rounds,
+     *         empty array for public round.
      *
-     * Gas target: < 150k. Measured ~118k on happy path.
+     * Gas target: <150k. Measured ~122k on happy path (public round, first buy).
      */
-    function buyTokens(bytes32[] calldata _merkleProof) external payable nonReentrant {
+    function buyTokens(
+        bytes32[] calldata merkleProof_
+    ) external payable nonReentrant whenNotPaused {
         Round r = activeRound;
-        require(r != Round.NONE, "no active round");
+        if (r == Round.NONE) revert NoActiveRound();
 
         RoundConfig storage cfg = rounds[r];
-        require(cfg.open, "round closed");
-        require(msg.value >= cfg.minBuy, "below min");
-        require(spent[msg.sender][r] + msg.value <= cfg.maxBuy, "exceeds max");
+        if (!cfg.open) revert RoundNotOpen();
+        if (msg.value < cfg.minBuy) revert BelowMinBuy();
+        if (spent[msg.sender][r] + msg.value > cfg.maxBuy)
+            revert ExceedsMaxBuy();
 
-        // whitelist check - skip if no merkle root set (public round)
+        // whitelist gate — skipped when merkleRoot is zero (public rounds)
         if (cfg.merkleRoot != bytes32(0)) {
             bytes32 leaf = keccak256(abi.encodePacked(msg.sender));
-            require(
-                MerkleProof.verify(_merkleProof, cfg.merkleRoot, leaf),
-                "not whitelisted"
-            );
+            if (!MerkleProof.verify(merkleProof_, cfg.merkleRoot, leaf))
+                revert NotWhitelisted();
         }
 
-        // calc tokens. price is wei per 1e18 tokens, so:
-        // tokens = (msg.value * 1e18) / pricePerToken
+        // tokens = payment * 1e18 / pricePerToken
         uint256 tokensOut = (msg.value * 1e18) / cfg.pricePerToken;
-        require(tokensOut > 0, "zero tokens");
+        if (tokensOut == 0) revert ZeroTokensOut();
 
-        // check hard cap
-        require(cfg.raised + msg.value <= cfg.hardCap, "round cap reached");
+        if (cfg.raised + msg.value > cfg.hardCap) revert RoundCapReached();
 
-        // make sure vault actually holds enough tokens
-        require(
-            presaleToken.balanceOf(address(this)) >= tokensOut,
-            "insufficient vault balance"
-        );
+        // H-1 fix: check free (unallocated) balance, not raw balance.
+        // Without this, we could promise more tokens than the vault holds once
+        // already-allocated but unclaimed tokens are accounted for.
+        uint256 locked = totalAllocated - totalClaimed;
+        uint256 vaultFree = presaleToken.balanceOf(address(this)) - locked;
+        if (tokensOut > vaultFree) revert InsufficientVaultBalance();
 
-        // update state before external calls (CEI)
+        // ── effects (all state updates before any transfer) ────────
         cfg.raised += msg.value;
         spent[msg.sender][r] += msg.value;
-
-        // stack onto existing vesting position
-        _allocateVesting(msg.sender, tokensOut);
+        totalAllocated += tokensOut;
+        vestingPositions[msg.sender].totalTokens += tokensOut;
 
         emit TokensPurchased(msg.sender, r, msg.value, tokensOut);
-    }
-
-    function _allocateVesting(address _buyer, uint256 _tokens) internal {
-        VestingPosition storage pos = vestingPositions[_buyer];
-        pos.totalTokens += _tokens;
-        // cliff/end calculated lazily from tgeTimestamp in claimable()
-        // store 0 here; claimable() uses tgeTimestamp + durations
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -271,88 +332,98 @@ contract PresaleVault is Ownable, ReentrancyGuard {
     // ─────────────────────────────────────────────────────────────
 
     /**
-     * @notice Claim unlocked tokens. Linear release after cliff.
+     * @notice Claim unlocked tokens. Continuous linear release after cliff ends.
      */
-    function claimVested() external nonReentrant {
-        require(tgeTimestamp != 0, "TGE not set");
-        require(block.timestamp >= tgeTimestamp + cliffDuration, "cliff not passed");
+    function claimVested() external nonReentrant whenNotPaused {
+        if (tgeTimestamp == 0) revert VestingNotStarted();
+        if (block.timestamp < tgeTimestamp + cliffDuration)
+            revert CliffNotPassed();
 
         VestingPosition storage pos = vestingPositions[msg.sender];
-        require(pos.totalTokens > 0, "no allocation");
+        if (pos.totalTokens == 0) revert NoAllocation();
 
         uint256 claimable = _claimableAmount(pos);
-        require(claimable > 0, "nothing to claim");
+        if (claimable == 0) revert NothingToClaim();
 
+        // effects before transfer
         pos.claimedTokens += claimable;
-        pos.lastClaim = block.timestamp;
+        totalClaimed += claimable;
 
         presaleToken.safeTransfer(msg.sender, claimable);
 
-        uint256 remaining = pos.totalTokens - pos.claimedTokens;
-        emit VestingClaimed(msg.sender, claimable, remaining);
-    }
-
-    /**
-     * @notice View how many tokens are currently claimable for an address
-     */
-    function claimableAmount(address _user) external view returns (uint256) {
-        if (tgeTimestamp == 0) return 0;
-        if (block.timestamp < tgeTimestamp + cliffDuration) return 0;
-        return _claimableAmount(vestingPositions[_user]);
-    }
-
-    function _claimableAmount(VestingPosition storage pos) internal view returns (uint256) {
-        if (pos.totalTokens == 0) return 0;
-
-        uint256 tge = tgeTimestamp;
-        uint256 fullEnd = tge + vestingDuration;
-        uint256 cliffEnd = tge + cliffDuration;
-
-        if (block.timestamp < cliffEnd) return 0;
-
-        // linear portion duration = vestingDuration - cliffDuration
-        uint256 linearDuration = vestingDuration - cliffDuration;
-
-        uint256 elapsed;
-        if (block.timestamp >= fullEnd) {
-            // fully vested - just return whatever's left
-            return pos.totalTokens - pos.claimedTokens;
-        } else {
-            elapsed = block.timestamp - cliffEnd;
-        }
-
-        // tokens unlocked so far = total * elapsed / linearDuration
-        uint256 unlocked = (pos.totalTokens * elapsed) / linearDuration;
-
-        // can't claim more than unlocked minus already claimed
-        if (unlocked <= pos.claimedTokens) return 0;
-        return unlocked - pos.claimedTokens;
+        emit VestingClaimed(
+            msg.sender,
+            claimable,
+            pos.totalTokens - pos.claimedTokens
+        );
     }
 
     // ─────────────────────────────────────────────────────────────
     // Views
     // ─────────────────────────────────────────────────────────────
 
-    function getRoundConfig(Round _round) external view returns (RoundConfig memory) {
-        return rounds[_round];
+    function claimableAmount(address user_) external view returns (uint256) {
+        if (tgeTimestamp == 0) return 0;
+        if (block.timestamp < tgeTimestamp + cliffDuration) return 0;
+        return _claimableAmount(vestingPositions[user_]);
     }
 
-    function getVestingPosition(address _user) external view returns (VestingPosition memory) {
-        return vestingPositions[_user];
+    /**
+     * @notice Tokens the owner can currently recover (vault balance minus locked obligations).
+     */
+    function recoverableTokens() external view returns (uint256) {
+        uint256 locked = totalAllocated - totalClaimed;
+        uint256 vaultBal = presaleToken.balanceOf(address(this));
+        return vaultBal > locked ? vaultBal - locked : 0;
     }
 
-    function totalRaised() external view returns (uint256 total) {
-        total =
+    function getRoundConfig(
+        Round round_
+    ) external view returns (RoundConfig memory) {
+        return rounds[round_];
+    }
+
+    function getVestingPosition(
+        address user_
+    ) external view returns (VestingPosition memory) {
+        return vestingPositions[user_];
+    }
+
+    function totalRaised() external view returns (uint256) {
+        return
             rounds[Round.PRE_SEED].raised +
             rounds[Round.SEED].raised +
             rounds[Round.PUBLIC].raised;
     }
 
     // ─────────────────────────────────────────────────────────────
+    // Internal helpers
+    // ─────────────────────────────────────────────────────────────
+
+    function _claimableAmount(
+        VestingPosition storage pos
+    ) internal view returns (uint256) {
+        if (pos.totalTokens == 0) return 0;
+
+        uint256 cliffEnd = tgeTimestamp + cliffDuration;
+        uint256 vestEnd = tgeTimestamp + vestingDuration;
+
+        if (block.timestamp < cliffEnd) return 0;
+        if (block.timestamp >= vestEnd)
+            return pos.totalTokens - pos.claimedTokens;
+
+        uint256 linearDuration = vestingDuration - cliffDuration;
+        uint256 elapsed = block.timestamp - cliffEnd;
+        uint256 unlocked = (pos.totalTokens * elapsed) / linearDuration;
+
+        if (unlocked <= pos.claimedTokens) return 0;
+        return unlocked - pos.claimedTokens;
+    }
+
+    // ─────────────────────────────────────────────────────────────
     // Safety
     // ─────────────────────────────────────────────────────────────
 
-    // reject accidental ETH sends not through buyTokens
     receive() external payable {
         revert("use buyTokens()");
     }

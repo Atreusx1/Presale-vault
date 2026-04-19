@@ -5,6 +5,7 @@
   "scripts": {
     "compile": "hardhat compile",
     "test": "hardhat test",
+    "report": "node scripts/report.js",
     "deploy:amoy": "hardhat run scripts/deploy.ts --network amoy",
     "deploy:bsc": "hardhat run scripts/deploy.ts --network bscTestnet",
     "verify:amoy": "hardhat verify --network amoy"

@@ -10,7 +10,9 @@
 //   npx hardhat verify --network amoy     <vault_addr> <token_addr> <cliff> <vesting>
 //   npx hardhat verify --network bscTestnet <vault_addr> <token_addr> <cliff> <vesting>
 
-import { ethers, run } from "hardhat";
+import { network } from "hardhat";
+
+const { ethers } = await network.connect();
 
 // ── config ────────────────────────────────────────────────────────────────────
 const CLIFF_DURATION = 90 * 24 * 3600; // 90 days
@@ -20,7 +22,7 @@ const VESTING_DURATION = 365 * 24 * 3600; // 365 days total
 const TOKEN_ADDRESS = process.env.PRESALE_TOKEN_ADDRESS ?? "";
 
 // round params for the initial public round opened right after deploy
-const PRICE_PER_TOKEN = ethers.parseEther("0.002"); // 0.002 native/token
+const PRICE_PER_TOKEN = ethers.parseEther("0.002");
 const HARD_CAP = ethers.parseEther("100");
 const MIN_BUY = ethers.parseEther("0.01");
 const MAX_BUY = ethers.parseEther("10");
